@@ -1,0 +1,60 @@
+# Free automatic GTFS updates for CoruñaBus (GitHub Actions + GitHub Pages).
+#
+# Copy this file to .github/workflows/publish-gtfs.yml in a PUBLIC repository
+# together with scripts/publish_gtfs.py (see docs/GTFS_UPDATES.md).
+#
+# Every day it downloads the official GTFS from the NAP with the NAP_API_KEY
+# secret, validates it and, only if it is new and valid, deploys
+# manifest.json + the ZIP to GitHub Pages. If anything fails, nothing is
+# deployed: the previous version stays online and the app keeps its data.
+
+name: Publish GTFS
+
+on:
+  schedule:
+    - cron: "17 5 * * *"   # every day at 05:17 UTC
+  workflow_dispatch:         # "Run workflow" button for a manual run
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/configure-pages@v5
+        id: pages
+
+      - name: Download, validate and prepare the site
+        id: build
+        env:
+          NAP_API_KEY: ${{ secrets.NAP_API_KEY }}
+          NAP_DOWNLOAD_URL: ${{ vars.NAP_DOWNLOAD_URL }}   # optional; empty = default NAP URL
+        run: |
+          set +e
+          python3 -I scripts/publish_gtfs.py --nap --base-url "${{ steps.pages.outputs.base_url }}" --out site
+          status=$?
+          set -e
+          if [ $status -eq 3 ]; then echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if [ $status -ne 0 ]; then exit $status; fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-pages-artifact@v3
+        if: steps.build.outputs.changed == 'true'
+        with:
+          path: site
+
+      - uses: actions/deploy-pages@v4
+        if: steps.build.outputs.changed == 'true'
+        id: deployment
