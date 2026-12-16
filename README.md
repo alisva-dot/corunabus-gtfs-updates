@@ -13,7 +13,13 @@ Los datos se republican **sin modificar**: el ZIP publicado es byte a byte el qu
 ## Cómo funciona
 
 1. Cada día a las 05:17 UTC (o a mano con *Actions › Publish GTFS › Run workflow*), el flujo `.github/workflows/publish-gtfs.yml` ejecuta `scripts/publish_gtfs.py`.
-2. El script descarga el GTFS del NAP con la clave guardada como secreto `NAP_API_KEY` y lo valida:
+2. El flujo pasa primero las pruebas automáticas (`tests/`, sin red ni clave). Después el script descarga el GTFS con la API oficial del NAP (https://nap.transportes.gob.es/Account/InstruccionesAPI), enviando la clave del secreto `NAP_API_KEY` en la cabecera `ApiKey`, y solo al NAP:
+   - `GET /api/Fichero/1376` (si falla, `GET /api/Fichero/GetList`): obtiene el conjunto de datos 1376 y sus ficheros;
+   - elige el fichero de tipo GTFS (el más reciente validado) y obtiene su `ficheroId`, que **no** es 1376;
+   - `GET /api/Fichero/downloadLink/{ficheroId}` devuelve el enlace de descarga, y con él se descarga el ZIP;
+   - ante errores temporales (5xx, 429, tiempos de espera) reintenta 3 veces (tras 5, 20 y 60 s); en el registro aparece el código HTTP, nunca la clave.
+
+   Después valida el ZIP:
    - comprueba que el ZIP está íntegro y tiene los ficheros obligatorios;
    - comprueba que las paradas están en A Coruña, la integridad entre líneas y viajes, y las fechas de servicio.
 3. Solo si el archivo es **nuevo y válido**, se despliega en GitHub Pages:
@@ -29,6 +35,8 @@ La app comprueba el manifiesto como mucho cada 12 horas. Antes de instalar los h
 
 1. *Settings › Secrets and variables › Actions › New repository secret*: `NAP_API_KEY` con la clave de la API del NAP. **Nunca** la escribas en un archivo de este repositorio.
 2. *Settings › Pages › Build and deployment › Source*: **GitHub Actions**.
-3. Opcional: si la URL de descarga del NAP cambia, crea en *Variables* una variable `NAP_DOWNLOAD_URL` con la nueva.
+3. Opcional: si la elección automática del fichero fallara, crea en *Variables* una variable `NAP_FICHERO_ID` con el identificador del fichero GTFS (no el del conjunto). Se ve en el registro de cada ejecución ("NAP: dataset 1376 … -> file …").
+
+Pruebas en local: `python3 -I -m unittest discover -s tests -v`
 
 Este repositorio no contiene claves, ni archivos GTFS, ni seguimiento de ningún tipo. Los ZIP y el manifiesto los genera el flujo en cada ejecución y no se guardan en el historial de Git.

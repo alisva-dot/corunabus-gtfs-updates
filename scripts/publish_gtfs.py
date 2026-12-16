@@ -7,11 +7,21 @@ site that CoruñaBus reads for automatic timetable updates:
     <out>/gtfs/gtfs_coruna-<sha12>.zip
 
 Designed to run in a free scheduled GitHub Actions workflow that deploys <out>
-to GitHub Pages (see docs/GTFS_UPDATES.md). Standard library only.
+to GitHub Pages. Standard library only.
+
+Download from the NAP (official API, https://nap.transportes.gob.es/Account/InstruccionesAPI):
+    1. GET /api/Fichero/{conjuntoDatoId}        dataset 1376 and its files
+       (fallback: GET /api/Fichero/GetList, filtered by conjuntoDatoId)
+    2. choose the GTFS file of the dataset       -> ficheroId (NOT 1376)
+    3. GET /api/Fichero/downloadLink/{ficheroId} -> download link
+    4. GET <link>                                 -> the ZIP
+The obsolete /api/Fichero/download/{ficheroId} is not used. Every API call
+sends the "ApiKey" header; the key is sent ONLY to nap.transportes.gob.es.
 
 The NAP API key is read ONLY from the NAP_API_KEY environment variable (a
 GitHub secret). It is never written to the output, never printed and never
-reaches the app.
+reaches the app. Optional NAP_FICHERO_ID skips step 1-2 (use only if the
+automatic choice is wrong).
 
 Usage
     # Download from the NAP (needs NAP_API_KEY):
@@ -23,25 +33,156 @@ Exit codes: 0 = site written, 3 = nothing new (published manifest already has
 this file), 1/2 = error. On any error NOTHING is written, so the previously
 deployed version stays online and the app keeps its current data.
 """
-import argparse, csv, datetime, hashlib, io, json, os, sys, urllib.request, zipfile
+import argparse, csv, datetime, hashlib, io, json, os, shutil, socket, sys, tempfile, time
+import urllib.error, urllib.parse, urllib.request, zipfile
 
 FEED_ID = "nap-1376"
 SCHEMA = 1
-DEFAULT_NAP_URL = "https://nap.transportes.gob.es/api/Fichero/download/1376"
+NAP_HOST = "nap.transportes.gob.es"
+NAP_API = f"https://{NAP_HOST}/api"
+DATASET_ID = 1376  # "conjunto de datos" Autobús urbano de la Coruña (not a file id)
 REQUIRED = ["agency.txt", "routes.txt", "stops.txt", "trips.txt", "stop_times.txt"]
 # Generous box around the A Coruña bus network (same check as the app).
 LAT_RANGE, LON_RANGE = (43.25, 43.42), (-8.50, -8.30)
 MAX_SIZE = 200_000_000
+
+# Retries for temporary failures only (HTTP 5xx/429, timeouts, connection errors).
+RETRY_DELAYS = (5, 20, 60)
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
 
 class Rejected(Exception):
     pass
 
 
-def fetch(url, headers=None, timeout=120):
-    request = urllib.request.Request(url, headers={"User-Agent": "gtfs-publisher", **(headers or {})})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return response.read()
+class DownloadError(Exception):
+    """Network/HTTP failure, with a message that never contains the API key."""
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
+def _redact(text, secret):
+    text = str(text)
+    return text.replace(secret, "***") if secret else text
+
+
+def _describe(url):
+    """Host + path only: never the query string (a signed link may carry tokens)."""
+    parts = urllib.parse.urlsplit(url)
+    return f"{parts.netloc}{parts.path}"
+
+
+def fetch(url, headers=None, timeout=120, api_key=None, retries=RETRY_DELAYS,
+          sleep=None, log=lambda message: print(message, file=sys.stderr)):
+    """GET with retries for temporary errors. The ApiKey header is added only for the NAP host."""
+    headers = {"User-Agent": "corunabus-gtfs-publisher", **(headers or {})}
+    if api_key and urllib.parse.urlsplit(url).hostname == NAP_HOST:
+        headers["ApiKey"] = api_key
+    where = _describe(url)
+    attempts = len(retries) + 1
+    for attempt in range(1, attempts + 1):
+        try:
+            request = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return response.read()
+        except urllib.error.HTTPError as error:
+            body = ""
+            try:
+                body = error.read(300).decode("utf-8", "replace").strip()
+            except Exception:
+                pass
+            message = f"HTTP {error.code} from {where}" + (f": {body}" if body else "")
+            if error.code == 401:
+                message += " (NAP_API_KEY missing or not valid)"
+            elif error.code == 403:
+                message += " (the API key has no access to this resource)"
+            elif error.code == 404:
+                message += " (not found: wrong dataset/file id?)"
+            message = _redact(message, api_key)
+            if error.code not in RETRYABLE_STATUS or attempt == attempts:
+                raise DownloadError(message + (f" after {attempt} attempts" if attempt > 1 else ""), error.code)
+        except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError) as error:
+            reason = getattr(error, "reason", error)
+            message = _redact(f"network error from {where}: {type(reason).__name__}: {reason}", api_key)
+            if attempt == attempts:
+                raise DownloadError(message + f" after {attempt} attempts")
+        delay = retries[attempt - 1]
+        log(f"temporary failure ({message}); retry {attempt}/{len(retries)} in {delay} s")
+        (sleep or time.sleep)(delay)
+
+
+def fetch_json(url, api_key, **kwargs):
+    data = fetch(url, {"Accept": "application/json"}, timeout=60, api_key=api_key, **kwargs)
+    try:
+        return json.loads(data.decode("utf-8-sig"))
+    except ValueError:
+        raise DownloadError(f"{_describe(url)} did not return JSON")
+
+
+def _date(value):
+    return (value or "")[:19]  # ISO 8601 "YYYY-MM-DDTHH:MM:SS" sorts chronologically
+
+
+def select_gtfs_file(dataset, dataset_id=DATASET_ID):
+    """Returns the FicheroAPI entry of the dataset's GTFS file (schema ConjuntoDatoAPI)."""
+    if not isinstance(dataset, dict) or dataset.get("conjuntoDatoId") != dataset_id:
+        raise Rejected(f"the NAP answer is not dataset {dataset_id}")
+    files = dataset.get("ficherosDto") or []
+    gtfs = [f for f in files if "gtfs" in (f.get("tipoFicheroNombre") or "").lower()
+            and isinstance(f.get("ficheroId"), int)]
+    if not gtfs:
+        kinds = sorted({f.get("tipoFicheroNombre") or "?" for f in files})
+        raise Rejected(f"dataset {dataset_id} has no GTFS file (file types: {kinds or 'none'})")
+    # Newest file first; a file validated by the NAP wins over an unvalidated one.
+    gtfs.sort(key=lambda f: (bool(f.get("validado")), _date(f.get("fechaActualizacion"))), reverse=True)
+    return gtfs[0]
+
+
+def find_dataset(file_list, dataset_id=DATASET_ID):
+    """Picks dataset `dataset_id` from a GetList answer (schema FicheroListAPI)."""
+    for dataset in (file_list or {}).get("conjuntosDatoDto") or []:
+        if dataset.get("conjuntoDatoId") == dataset_id:
+            return dataset
+    raise Rejected(f"dataset {dataset_id} not found in /api/Fichero/GetList")
+
+
+def parse_download_link(data):
+    """downloadLink answers a JSON string with the link (plain text accepted too)."""
+    text = data.decode("utf-8-sig").strip() if isinstance(data, bytes) else str(data).strip()
+    try:
+        value = json.loads(text)
+    except ValueError:
+        value = text
+    if not isinstance(value, str) or not value.startswith("https://"):
+        raise DownloadError("downloadLink did not return an HTTPS link")
+    return value
+
+
+def download_from_nap(api_key, dataset_id=DATASET_ID, fichero_id=None, log=lambda m: print(m, file=sys.stderr), **kwargs):
+    """Returns (zip bytes, description of the file used)."""
+    if fichero_id is None:
+        try:
+            dataset = fetch_json(f"{NAP_API}/Fichero/{dataset_id}", api_key, log=log, **kwargs)
+        except DownloadError as error:
+            if error.status in (401, 403):
+                raise
+            log(f"dataset endpoint failed ({error}); trying /api/Fichero/GetList")
+            dataset = find_dataset(fetch_json(f"{NAP_API}/Fichero/GetList", api_key, log=log, **kwargs), dataset_id)
+        chosen = select_gtfs_file(dataset, dataset_id)
+        fichero_id = chosen["ficheroId"]
+        info = (f"dataset {dataset_id} \"{dataset.get('nombre') or ''}\" -> file {fichero_id} "
+                f"({chosen.get('tipoFicheroNombre')}, updated {_date(chosen.get('fechaActualizacion'))}, "
+                f"valid until {_date(chosen.get('fechaHasta'))[:10] or '?'})")
+    else:
+        info = f"file {fichero_id} (NAP_FICHERO_ID)"
+    log(f"NAP: {info}")
+    link = parse_download_link(fetch(f"{NAP_API}/Fichero/downloadLink/{fichero_id}",
+                                     {"Accept": "application/json"}, timeout=60, api_key=api_key, log=log, **kwargs))
+    log(f"NAP: downloading from {_describe(link)}")
+    data = fetch(link, {"Accept": "application/octet-stream, application/zip"}, timeout=180,
+                 api_key=api_key, log=log, **kwargs)
+    return data, info
 
 
 def rows(z, name):
@@ -99,7 +240,31 @@ def analyse(data):
     return dates[0], dates[-1]
 
 
-def main():
+def write_site(out, name, data, manifest):
+    """Atomic: everything is written to a temporary folder that replaces `out` only when complete."""
+    parent = os.path.dirname(os.path.abspath(out)) or "."
+    staging = tempfile.mkdtemp(prefix=".site-", dir=parent)
+    try:
+        os.makedirs(os.path.join(staging, "gtfs"))
+        with open(os.path.join(staging, "gtfs", name), "wb") as f:
+            f.write(data)
+        with open(os.path.join(staging, "manifest.json"), "w", encoding="utf-8") as f:
+            json.dump(manifest, f, ensure_ascii=False, indent=2)
+        # Plain index so the site root is not a 404 (no tracking, no scripts).
+        with open(os.path.join(staging, "index.html"), "w", encoding="utf-8") as f:
+            f.write("<!doctype html><meta charset=utf-8><title>CoruñaBus GTFS</title>"
+                    "<p>Official GTFS of the A Coruña urban bus (NAP MITRAMS, dataset 1376), republished for "
+                    "the CoruñaBus app. <a href=manifest.json>manifest.json</a></p>")
+        open(os.path.join(staging, ".nojekyll"), "w").close()
+        if os.path.exists(out):
+            shutil.rmtree(out)
+        os.replace(staging, out)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--nap", action="store_true", help="download from the NAP using NAP_API_KEY")
@@ -108,35 +273,39 @@ def main():
     parser.add_argument("--out", required=True, help="output folder (deployed as the site)")
     parser.add_argument("--now", help="publication time, ISO 8601 (tests only)")
     parser.add_argument("--force", action="store_true", help="write even if already published")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     base = args.base_url.rstrip("/")
     if not base.startswith("https://"):
         sys.exit("error: --base-url must be HTTPS (the app rejects anything else)")
 
+    key = ""
     try:
         if args.nap:
             key = os.environ.get("NAP_API_KEY", "").strip()
             if not key:
                 sys.exit("error: NAP_API_KEY is not set")
-            url = os.environ.get("NAP_DOWNLOAD_URL", "").strip() or DEFAULT_NAP_URL
-            data = fetch(url, {"ApiKey": key})
-            origin = "NAP MITRAMS · Autobús urbano de la Coruña (dataset 1376)"
+            fichero = os.environ.get("NAP_FICHERO_ID", "").strip()
+            if fichero and not fichero.isdigit():
+                sys.exit("error: NAP_FICHERO_ID must be a number")
+            data, _ = download_from_nap(key, fichero_id=int(fichero) if fichero else None)
         else:
             data = open(args.zip, "rb").read()
-            origin = "NAP MITRAMS · Autobús urbano de la Coruña (dataset 1376)"
+        origin = "NAP MITRAMS · Autobús urbano de la Coruña (dataset 1376)"
         valid_from, valid_until = analyse(data)
     except Rejected as error:
-        sys.exit(f"rejected: {error}. Nothing published; the current version stays online.")
-    except Exception as error:  # network, HTTP 401/404...
-        sys.exit(f"error: {type(error).__name__}: {error}. Nothing published.")
+        sys.exit(_redact(f"rejected: {error}. Nothing published; the current version stays online.", key))
+    except DownloadError as error:
+        sys.exit(_redact(f"error: {error}. Nothing published; the current version stays online.", key))
+    except Exception as error:  # anything unexpected
+        sys.exit(_redact(f"error: {type(error).__name__}: {error}. Nothing published.", key))
 
     sha = hashlib.sha256(data).hexdigest()
 
     # Skip when the published manifest already describes this exact file.
     if not args.force:
         try:
-            current = json.loads(fetch(f"{base}/manifest.json", timeout=30))
+            current = json.loads(fetch(f"{base}/manifest.json", timeout=30, retries=()))
             if current.get("sha256") == sha:
                 print(f"unchanged: {sha[:12]} already published")
                 sys.exit(3)
@@ -162,17 +331,7 @@ def main():
         "validUntil": valid_until,
         "source": origin,
     }
-    os.makedirs(os.path.join(args.out, "gtfs"), exist_ok=True)
-    with open(os.path.join(args.out, "gtfs", name), "wb") as f:
-        f.write(data)
-    with open(os.path.join(args.out, "manifest.json"), "w", encoding="utf-8") as f:
-        json.dump(manifest, f, ensure_ascii=False, indent=2)
-    # Plain index so the site root is not a 404 (no tracking, no scripts).
-    with open(os.path.join(args.out, "index.html"), "w", encoding="utf-8") as f:
-        f.write("<!doctype html><meta charset=utf-8><title>CoruñaBus GTFS</title>"
-                "<p>Official GTFS of the A Coruña urban bus (NAP MITRAMS, dataset 1376), republished for "
-                "the CoruñaBus app. <a href=manifest.json>manifest.json</a></p>")
-    open(os.path.join(args.out, ".nojekyll"), "w").close()
+    write_site(args.out, name, data, manifest)
     print(json.dumps(manifest, ensure_ascii=False, indent=2))
 
 

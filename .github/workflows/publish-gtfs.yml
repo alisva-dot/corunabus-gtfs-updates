@@ -3,8 +3,9 @@
 # Copy this file to .github/workflows/publish-gtfs.yml in a PUBLIC repository
 # together with scripts/publish_gtfs.py (see docs/GTFS_UPDATES.md).
 #
-# Every day it downloads the official GTFS from the NAP with the NAP_API_KEY
-# secret, validates it and, only if it is new and valid, deploys
+# Every day it finds the GTFS file of NAP dataset 1376 (official API:
+# /api/Fichero/{conjuntoDatoId} -> ficheroId -> /api/Fichero/downloadLink/{ficheroId}),
+# downloads it with the NAP_API_KEY secret, validates it and, only if it is new and valid, deploys
 # manifest.json + the ZIP to GitHub Pages. If anything fails, nothing is
 # deployed: the previous version stays online and the app keeps its data.
 
@@ -33,6 +34,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Test the publisher (no network, no key)
+        run: python3 -I -m unittest discover -s tests -v
+
       - uses: actions/configure-pages@v5
         id: pages
 
@@ -40,7 +44,7 @@ jobs:
         id: build
         env:
           NAP_API_KEY: ${{ secrets.NAP_API_KEY }}
-          NAP_DOWNLOAD_URL: ${{ vars.NAP_DOWNLOAD_URL }}   # optional; empty = default NAP URL
+          NAP_FICHERO_ID: ${{ vars.NAP_FICHERO_ID }}   # optional; empty = GTFS file of dataset 1376 chosen automatically
         run: |
           set +e
           python3 -I scripts/publish_gtfs.py --nap --base-url "${{ steps.pages.outputs.base_url }}" --out site
